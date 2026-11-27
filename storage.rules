@@ -7,5 +7,15 @@ service firebase.storage {
       allow write: if request.auth != null && request.auth.uid == uid;
       allow read: if false;
     }
+
+    // Short-lived staging area for files the app sends to the AI Cloud
+    // Functions (aiTranscribe / aiExtractText). The owner may upload (<= 50 MB);
+    // only the Cloud Function (admin SDK) reads, then deletes them.
+    match /ai-uploads/{uid}/{fileId} {
+      allow write: if request.auth != null
+                   && request.auth.uid == uid
+                   && request.resource.size < 50 * 1024 * 1024;
+      allow read: if false;
+    }
   }
 }

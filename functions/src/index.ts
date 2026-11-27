@@ -12,6 +12,7 @@
  * job (idempotent — a duplicate finalize won't regenerate an existing note).
  */
 import { onObjectFinalized } from 'firebase-functions/v2/storage';
+import { onCall, HttpsError, type CallableRequest } from 'firebase-functions/v2/https';
 import { defineSecret } from 'firebase-functions/params';
 import * as logger from 'firebase-functions/logger';
 import { initializeApp } from 'firebase-admin/app';
@@ -53,11 +54,15 @@ interface GeneratedNote {
 
 // ── Transcription ────────────────────────────────────────────────────────────
 
-async function transcribeFile(openai: OpenAI, path: string): Promise<string> {
+async function transcribeFile(
+  openai: OpenAI,
+  path: string,
+  prompt: string = TRANSCRIBE_PROMPT
+): Promise<string> {
   const result = await openai.audio.transcriptions.create({
     file: createReadStream(path),
     model: TRANSCRIBE_MODEL,
-    prompt: TRANSCRIBE_PROMPT,
+    prompt,
   });
   return result.text ?? '';
 }
@@ -97,17 +102,22 @@ function splitAudio(inputPath: string, workDir: string): Promise<string[]> {
   });
 }
 
-async function transcribe(openai: OpenAI, inputPath: string, workDir: string): Promise<string> {
+async function transcribe(
+  openai: OpenAI,
+  inputPath: string,
+  workDir: string,
+  prompt: string = TRANSCRIBE_PROMPT
+): Promise<string> {
   const size = statSync(inputPath).size;
   if (size <= MAX_WHISPER_BYTES) {
-    return (await transcribeFile(openai, inputPath)).trim();
+    return (await transcribeFile(openai, inputPath, prompt)).trim();
   }
   logger.info(`Audio is ${size} bytes — splitting into ${SEGMENT_SECONDS}s chunks`);
   const chunks = await splitAudio(inputPath, workDir);
   if (!chunks.length) throw new Error('Audio split produced no chunks');
   const parts: string[] = [];
   for (const chunk of chunks) {
-    parts.push((await transcribeFile(openai, chunk)).trim());
+    parts.push((await transcribeFile(openai, chunk, prompt)).trim());
   }
   return parts.filter(Boolean).join('\n\n');
 }
@@ -130,7 +140,7 @@ async function generateNote(openai: OpenAI, transcript: string): Promise<Generat
         content: `Analyze this meeting transcript and return a JSON object with this exact shape:
 {
   "title": "Meeting topic in 2-4 words",
-  "subtitle": "One sentence describing the meeting and its main outcome",
+  "subtitle": "A short tagline for the meeting, 5 words maximum",
   "overview": [
     { "bold": "Meeting Type", "text": "e.g. team standup, client call, strategy session, 1-on-1" },
     { "bold": "Core Objective", "text": "what the meeting was trying to accomplish" },
@@ -268,3 +278,209 @@ export const processRecording = onObjectFinalized(
     }
   }
 );
+
+// ── Client-facing OpenAI proxy (callable) ────────────────────────────────────
+//
+// The mobile app must never hold the OpenAI key (EXPO_PUBLIC_* values are baked
+// into the shipped bundle). Instead it calls these authenticated functions and
+// the key stays in the OPENAI_API_KEY secret.
+//
+// Files: small ones are sent inline as base64; anything bigger is uploaded by
+// the client to `ai-uploads/{uid}/{id}` (callable requests cap at 10 MB) and
+// referenced by `path`. Staged files are always deleted after use.
+
+const AI_BUCKET = 'studypup-b3973.firebasestorage.app';
+const AI_STAGING_PREFIX = 'ai-uploads';
+const MAX_INLINE_BYTES = 7 * 1024 * 1024; // decoded size; base64 + JSON stays < 10 MB
+const CHAT_MODELS = new Set(['gpt-4o-mini', 'gpt-4o']);
+const MAX_CHAT_TOKENS = 4096;
+const MAX_CHAT_CHARS = 200_000;
+const AUDIO_EXTS = new Set(['m4a', 'mp3', 'mp4', 'mpeg', 'mpga', 'wav', 'webm', 'ogg', 'flac', 'aac']);
+const IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+
+const AI_CALLABLE = {
+  region: 'us-east1',
+  secrets: [OPENAI_API_KEY],
+  memory: '1GiB' as const,
+  timeoutSeconds: 300,
+  maxInstances: 20, // caps worst-case spend if an account is abused
+};
+
+function requireUid(req: CallableRequest<unknown>): string {
+  const uid = req.auth?.uid;
+  if (!uid) throw new HttpsError('unauthenticated', 'Sign in to use AI features.');
+  return uid;
+}
+
+/** Log the real failure, hand the client a message that can't leak provider details. */
+function aiFailure(label: string, e: unknown): never {
+  if (e instanceof HttpsError) throw e;
+  logger.error(`${label} failed`, e);
+  const status = (e as { status?: number })?.status;
+  if (status === 429) throw new HttpsError('resource-exhausted', 'AI is busy right now. Try again shortly.');
+  throw new HttpsError('internal', 'AI request failed. Please try again.');
+}
+
+interface FileInput { base64?: unknown; path?: unknown }
+
+/**
+ * Materialize the caller's file at `dest`, from inline base64 or a staged
+ * Storage object (which must live under the caller's own staging folder).
+ * Returns a cleanup that removes the staged object.
+ */
+async function loadInputFile(
+  data: FileInput,
+  uid: string,
+  dest: string
+): Promise<() => Promise<void>> {
+  if (typeof data.base64 === 'string' && data.base64.length > 0) {
+    const buf = Buffer.from(data.base64, 'base64');
+    if (buf.length > MAX_INLINE_BYTES) {
+      throw new HttpsError('invalid-argument', 'File too large to send inline; upload it instead.');
+    }
+    await fs.writeFile(dest, buf);
+    return async () => {};
+  }
+  if (typeof data.path === 'string') {
+    const prefix = `${AI_STAGING_PREFIX}/${uid}/`;
+    if (!data.path.startsWith(prefix) || data.path.includes('..')) {
+      throw new HttpsError('permission-denied', 'Invalid upload path.');
+    }
+    const file = getStorage().bucket(AI_BUCKET).file(data.path);
+    try {
+      await file.download({ destination: dest });
+    } catch (e) {
+      logger.warn('Could not download staged file', data.path, e);
+      throw new HttpsError('not-found', 'Uploaded file not found.');
+    }
+    return async () => { await file.delete({ ignoreNotFound: true }).catch(() => {}); };
+  }
+  throw new HttpsError('invalid-argument', 'Provide file data as `base64` or `path`.');
+}
+
+/** Chat completion → text (JSON mode optional). Replaces client-side openai-service calls. */
+export const aiChat = onCall(AI_CALLABLE, async (req) => {
+  requireUid(req);
+  const { messages, model, temperature, maxTokens, json } = (req.data ?? {}) as {
+    messages?: unknown; model?: unknown; temperature?: unknown; maxTokens?: unknown; json?: unknown;
+  };
+
+  if (!Array.isArray(messages) || messages.length === 0 || messages.length > 60) {
+    throw new HttpsError('invalid-argument', 'messages must be a non-empty array (max 60).');
+  }
+  let chars = 0;
+  const clean: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [];
+  for (const m of messages as Array<{ role?: unknown; content?: unknown }>) {
+    if ((m?.role !== 'system' && m?.role !== 'user' && m?.role !== 'assistant') || typeof m.content !== 'string') {
+      throw new HttpsError('invalid-argument', 'Each message needs a valid role and string content.');
+    }
+    chars += m.content.length;
+    clean.push({ role: m.role, content: m.content });
+  }
+  if (chars > MAX_CHAT_CHARS) throw new HttpsError('invalid-argument', 'Prompt too long.');
+
+  const chosenModel = typeof model === 'string' && CHAT_MODELS.has(model) ? model : 'gpt-4o-mini';
+  const temp = typeof temperature === 'number' ? Math.min(Math.max(temperature, 0), 2) : 0.7;
+  const maxTok = typeof maxTokens === 'number' ? Math.min(Math.max(Math.floor(maxTokens), 1), MAX_CHAT_TOKENS) : undefined;
+
+  try {
+    const openai = new OpenAI({ apiKey: OPENAI_API_KEY.value() });
+    const completion = await openai.chat.completions.create({
+      model: chosenModel,
+      temperature: temp,
+      max_tokens: maxTok,
+      messages: clean,
+      ...(json === true ? { response_format: { type: 'json_object' as const } } : {}),
+    });
+    const content = completion.choices[0]?.message?.content;
+    if (!content) throw new HttpsError('internal', 'No response content from AI.');
+    return { content };
+  } catch (e) {
+    aiFailure('aiChat', e);
+  }
+});
+
+/** Audio → transcript. Large files are chunked exactly like the recording pipeline. */
+export const aiTranscribe = onCall(AI_CALLABLE, async (req) => {
+  const uid = requireUid(req);
+  const data = (req.data ?? {}) as FileInput & { ext?: unknown; prompt?: unknown };
+  const ext = typeof data.ext === 'string' && AUDIO_EXTS.has(data.ext.toLowerCase()) ? data.ext.toLowerCase() : 'm4a';
+  const prompt =
+    typeof data.prompt === 'string' && data.prompt.length > 0 ? data.prompt.slice(0, 500) : TRANSCRIBE_PROMPT;
+
+  const workDir = join(tmpdir(), `ai-${randomUUID()}`);
+  let cleanup: () => Promise<void> = async () => {};
+  try {
+    await fs.mkdir(workDir, { recursive: true });
+    const inputPath = join(workDir, `input.${ext}`);
+    cleanup = await loadInputFile(data, uid, inputPath);
+    const openai = new OpenAI({ apiKey: OPENAI_API_KEY.value() });
+    const text = await transcribe(openai, inputPath, workDir, prompt);
+    return { text };
+  } catch (e) {
+    aiFailure('aiTranscribe', e);
+  } finally {
+    await cleanup();
+    await fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+/** Image OCR (vision) or PDF text extraction. */
+export const aiExtractText = onCall(AI_CALLABLE, async (req) => {
+  const uid = requireUid(req);
+  const data = (req.data ?? {}) as FileInput & { kind?: unknown; mime?: unknown };
+  if (data.kind !== 'pdf' && data.kind !== 'image') {
+    throw new HttpsError('invalid-argument', 'kind must be "pdf" or "image".');
+  }
+
+  const workDir = join(tmpdir(), `ai-${randomUUID()}`);
+  let cleanup: () => Promise<void> = async () => {};
+  let openaiFileId: string | null = null;
+  const openai = new OpenAI({ apiKey: OPENAI_API_KEY.value() });
+  try {
+    await fs.mkdir(workDir, { recursive: true });
+    const inputPath = join(workDir, data.kind === 'pdf' ? 'input.pdf' : 'input.img');
+    cleanup = await loadInputFile(data, uid, inputPath);
+
+    if (data.kind === 'image') {
+      const mime = typeof data.mime === 'string' && IMAGE_MIMES.has(data.mime) ? data.mime : 'image/jpeg';
+      const b64 = (await fs.readFile(inputPath)).toString('base64');
+      const completion = await openai.chat.completions.create({
+        model: 'gpt-4o-mini',
+        max_tokens: 1024,
+        messages: [
+          { role: 'system', content: 'Extract all text from this image. Return only the raw text, no markdown or explanation.' },
+          { role: 'user', content: [{ type: 'image_url', image_url: { url: `data:${mime};base64,${b64}` } }] },
+        ],
+      });
+      return { text: (completion.choices[0]?.message?.content ?? '').trim() };
+    }
+
+    // PDF: upload to OpenAI Files, extract with gpt-4o, always delete the file after.
+    const uploaded = await openai.files.create({
+      file: createReadStream(inputPath),
+      purpose: 'user_data' as any,
+    });
+    openaiFileId = uploaded.id;
+    const completion = await openai.chat.completions.create({
+      model: 'gpt-4o',
+      max_tokens: 4096,
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'Extract all text from this document. Return only the raw text content, preserving paragraph structure. No commentary.' },
+            { type: 'file', file: { file_id: openaiFileId } },
+          ] as any,
+        },
+      ],
+    });
+    return { text: (completion.choices[0]?.message?.content ?? '').trim() };
+  } catch (e) {
+    aiFailure('aiExtractText', e);
+  } finally {
+    if (openaiFileId) await openai.files.del(openaiFileId).catch(() => {});
+    await cleanup();
+    await fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
